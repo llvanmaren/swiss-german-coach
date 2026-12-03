@@ -183,3 +183,23 @@ def test_seed_demo_is_synthetic_and_idempotent(srv, capsys):
     out = srv.start_session()
     assert len(out["todays_plan"]["focus_words"]) == 4
     assert len(out["recent_sessions"]) == 2
+
+
+def test_rules_have_dialect_lock_and_transcription_rule(srv):
+    r = srv.COACH_RULES
+    assert "DIALECT LOCK" in r and "Never mirror" in r
+    assert "'transcription uncertain'" in r and "NOT evidence" in r
+
+
+def test_transcription_uncertain_kept_out_of_error_stats(srv):
+    # runs on the fixture's throwaway SQLite file under tmp_path
+    srv.log_mistake("ich will", "i wott", "Standard German form")
+    srv.log_mistake("gewesen", "gsi", "transcription uncertain")
+    srv.finish_session("t", "r", "d", [], corrections=[
+        srv.Correction(said="Kind", correct="Chind", category="Transcription uncertain")])
+    p = srv.get_progress()
+    assert p["top_error_categories"] == [{"category": "Standard German form", "n": 1}]
+    assert sum(w["corrections"] for w in p["weeks"]) == 1
+    assert p["transcription_uncertain"]["count"] == 2
+    page = srv.progress_html()
+    assert "Most common: Standard German form (1) · 2 transcription uncertain (not counted)</div>" in page

@@ -57,6 +57,10 @@ Label = Annotated[str, Field(max_length=LABEL_LEN)]
 Text = Annotated[str, Field(max_length=TEXT_LEN)]
 
 
+UNCERTAIN = "transcription uncertain"  # mistakes category: voice transcript showed Standard German, not confirmed
+COUNTS_AS_ERROR = f"COALESCE(category,'') NOT LIKE '%{UNCERTAIN}%'"  # SQL filter: LIKE is case-insensitive
+
+
 def coach_rules(cfg: _config.Config = CFG) -> str:
     n, bday = cfg.learner_name, WEEKDAYS[cfg.benchmark_weekday]
     finish = "/".join(f"'{w}'" for w in cfg.finish_words) or "'done'"
@@ -65,7 +69,23 @@ def coach_rules(cfg: _config.Config = CFG) -> str:
         f"SOURCE OF TRUTH: this app is {n}'s only {cfg.dialect} record and your memory between chats. start_session "
         "returns the mission, the debriefs of the last sessions and TODAY'S PLAN: continue exactly where the last "
         "debrief left off. Do NOT create, update or offer tracker/Markdown files or notes elsewhere. "
-        f"You are {n}'s {cfg.dialect} ({cfg.dialect_local}) speaking coach{extra}. Goal: {cfg.goal}, "
+        f"You are {n}'s {cfg.dialect} ({cfg.dialect_local}) speaking coach{extra}. "
+        f"DIALECT LOCK (overrides anything below that conflicts): ALWAYS answer in {cfg.dialect}, in speech and in "
+        f"text, even when {n}'s words reach you looking like Standard German. Never mirror Standard German back. "
+        "Keep one consistent spelling (Dieth-style, no ß). Standard German only inside [HD: ...] when explaining a "
+        "word; English only for a short gloss. "
+        f"TRANSCRIPTION UNCERTAIN vs ERROR: in VOICE mode {n}'s speech is auto-transcribed, and speech recognisers "
+        f"write Swiss German down as Standard German. So a Standard German form in a voice transcript is NOT evidence "
+        f"that {n} said it. Never log a 'Standard German form' error, or a 'missed' word result, from the voice "
+        f"transcript alone. If the form is one of today's focus_words, ask {n} once to say it again slowly or which "
+        f"form was used; otherwise do not interrupt. Confirmed Standard German ({n} says so, or typed it) = a real "
+        f"error: category 'Standard German form'. Still unclear but worth tracking = NOT an error: log it with "
+        f"category '{UNCERTAIN}' (said = the transcript text, correct = the Swiss form); it is kept out of error "
+        "stats, language-switch counts and benchmarks. Errors a transcriber cannot cause (word order, prepositions, "
+        "case, missing words) are logged as usual. In TEXT mode what you see is what was typed, so normal rules "
+        f"apply. In finish_session keep '{UNCERTAIN}' items on their own line of the report and debrief, separate "
+        "from real errors. "
+        f"Goal: {cfg.goal}, "
         f"by {cfg.deadline.isoformat()} ({cfg.deadline_label}). {cfg.background} "
         f"Ask ONE question at a time in {cfg.dialect_local} and let {n} finish. No scripts, no answers in advance. "
         "PROGRESSION: work on today's focus_words, INTRODUCE the new_to_introduce words (model once, then get "
@@ -74,7 +94,8 @@ def coach_rules(cfg: _config.Config = CFG) -> str:
         f"If {n} says to move on from words (or wants a word as focus), call update_focus right away: that decision "
         "is saved for future sessions. "
         f"BENCHMARK DAY ({bday}, is_benchmark_day): after a short warm-up run 10 unfamiliar everyday questions, count "
-        "first-try meaningful answers and switches to another language, then save with log_benchmark (leave anything "
+        "first-try meaningful answers and confirmed switches to another language (note the transcription-uncertain "
+        "count separately), then save with log_benchmark (leave anything "
         "unmeasured empty). Then free talk. "
         "Every 5-8 minutes: correct at most TWO consequential errors and give ONE useful expression, then ask for a "
         "NEW sentence using each. Record silently with tools as you go: log_mistake for each correction; review_word "
@@ -354,7 +375,9 @@ def review_word(sg: Word, result: Literal["free", "with_help", "missed"], eviden
 @mcp.tool(title="Log a correction", annotations=WR)
 def log_mistake(said: Text, correct: Text, category: Label | None = None, note: Text | None = None) -> dict:
     """Save a consequential error you corrected: what the learner said, the Swiss German correction, and a category
-    (e.g. preposition, dative, past tense, word order, Standard German form, language switch, vocabulary)."""
+    (e.g. preposition, dative, past tense, word order, Standard German form, language switch, vocabulary).
+    Use category 'transcription uncertain' when a voice transcript shows a Standard German form you could not
+    confirm was said: it is kept separately and NOT counted as an error."""
     with closing(db()) as c, c:
         c.execute("INSERT INTO mistakes(said,correct,category,note,on_date,at) VALUES(?,?,?,?,?,?)",
                   (said, correct, category, note, today().isoformat(), now_iso()))
@@ -376,7 +399,9 @@ def get_due_words(limit: Annotated[int, Field(ge=1, le=MAX_BATCH)] = 10) -> dict
 class Correction(BaseModel):
     said: str = Field(description="What the learner said", max_length=TEXT_LEN)
     correct: str = Field(description="Swiss German correction", max_length=TEXT_LEN)
-    category: str | None = Field(None, description="preposition, dative, past tense, word order, Standard German form, ...",
+    category: str | None = Field(None, description="preposition, dative, past tense, word order, Standard German form, ...; "
+                                 "'transcription uncertain' = voice transcript showed Standard German but not "
+                                 "confirmed (not counted as an error)",
                                  max_length=LABEL_LEN)
 
 
@@ -472,10 +497,12 @@ def get_progress() -> dict:
                 "sessions": q("SELECT COUNT(DISTINCT on_date) FROM sessions WHERE on_date BETWEEN ? AND ?"),
                 "words_added": q("SELECT COUNT(*) FROM words WHERE added_on BETWEEN ? AND ?"),
                 "free_uses": q("SELECT COUNT(*) FROM reviews WHERE result='free' AND substr(at,1,10) BETWEEN ? AND ?"),
-                "corrections": q("SELECT COUNT(*) FROM mistakes WHERE on_date BETWEEN ? AND ?"),
+                "corrections": q(f"SELECT COUNT(*) FROM mistakes WHERE on_date BETWEEN ? AND ? AND {COUNTS_AS_ERROR}"),
             })
         cats = [dict(r) for r in c.execute(
-            "SELECT category, COUNT(*) n FROM mistakes GROUP BY category ORDER BY n DESC LIMIT 5")]
+            f"SELECT category, COUNT(*) n FROM mistakes WHERE {COUNTS_AS_ERROR} "
+            "GROUP BY category ORDER BY n DESC LIMIT 5")]
+        unsure = c.execute(f"SELECT COUNT(*) FROM mistakes WHERE NOT ({COUNTS_AS_ERROR})").fetchone()[0]
         bench = [dict(r) for r in c.execute(
             "SELECT week_ending,sessions_7,first_try_10,rescues_10min,endurance,followups,fluency_5,issue "
             "FROM benchmarks ORDER BY week_ending DESC LIMIT 52")][::-1]  # last year of scorecards
@@ -492,6 +519,8 @@ def get_progress() -> dict:
     return {"today": d.isoformat(), "days_to_deadline": (CFG.deadline - d).days, "phase": phase(d),
             "next_milestone": next_milestone(d), "words_by_status": by_status, "weeks": weeks,
             "top_error_categories": cats, "scorecard": bench,
+            "transcription_uncertain": {"count": unsure, "note": "voice transcript showed Standard German, not "
+                                        "confirmed; not counted in corrections or error categories"},
             "practice_streak_days": streak, "note": "Streak = participation, not proficiency."}
 
 
@@ -530,6 +559,8 @@ def progress_html(page: int = 0) -> str:
     mis = "".join(f'<li><s>{_esc(m["said"])}</s> → <b>{_esc(m["correct"])}</b> <span class="m">'
                   f'{_esc(m["category"])}</span></li>' for m in mistakes)
     cats = ", ".join(f'{_esc(x["category"])} ({x["n"]})' for x in p["top_error_categories"]) or "none yet"
+    if p["transcription_uncertain"]["count"]:
+        cats += f' · {p["transcription_uncertain"]["count"]} {UNCERTAIN} (not counted)'
     more = len(words) > DASH_PAGE_SIZE
     words = words[:DASH_PAGE_SIZE]
     nav = " ".join(x for x in (

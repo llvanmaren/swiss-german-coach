@@ -141,6 +141,10 @@ Check it end to end (read-only):
    `start_session`, then opens with a question in dialect. Say *"fertig"* when done so it calls `finish_session`.
 4. Voice mode: start in a chat that has the app enabled. Tool calls may happen less often in voice, which is why
    `finish_session` accepts everything in one batch.
+   Speech recognisers write Swiss German down as Standard German, so the coach always answers in dialect (it
+   never mirrors the transcript) and does not count a Standard German form in a voice transcript as an error
+   unless it is confirmed. Unconfirmed ones are logged as `transcription uncertain` and kept out of the correction
+   counts and error categories (`get_progress` reports them separately).
 
 After changing tool definitions, refresh the app in ChatGPT's settings so it picks up the new schema.
 
